@@ -890,21 +890,17 @@ function pdfRanges(nums) {
   return out.join(", ");
 }
 // Couverture réduite (160 pixels de large) pour un PDF léger ; null si l'image ne se charge pas.
-function pdfCover(url) {
-  return new Promise(ok => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      try {
-        const w = 160, h = Math.round(img.naturalHeight * w / img.naturalWidth) || 240;
-        const c = document.createElement("canvas"); c.width = w; c.height = h;
-        c.getContext("2d").drawImage(img, 0, 0, w, h);
-        ok({ data: c.toDataURL("image/jpeg", 0.75), ratio: h / w });
-      } catch (e) { ok(null); }
-    };
-    img.onerror = () => ok(null);
-    img.src = url;
-  });
+// Chargée en direct (« pdf=1 ») : la mémoire hors ligne garde des copies que le PDF ne peut pas lire.
+async function pdfCover(url) {
+  try {
+    const res = await fetch(url + (url.includes("?") ? "&" : "?") + "pdf=1", { mode: "cors", cache: "no-store" });
+    if (!res.ok) return null;
+    const bmp = await createImageBitmap(await res.blob());
+    const w = 160, h = Math.round(bmp.height * w / bmp.width) || 240;
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+    return { data: c.toDataURL("image/jpeg", 0.75), ratio: h / w };
+  } catch (e) { return null; }
 }
 async function pdfCovers(list) {
   const urls = [...new Set(list.map(m => m.cover).filter(Boolean))], out = new Map();

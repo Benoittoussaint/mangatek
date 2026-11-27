@@ -14,11 +14,14 @@ self.addEventListener("activate", e => {
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET") return;
+  // Couverture demandée pour le PDF : toujours en direct, sans copie gardée.
+  if (url.searchParams.has("pdf")) return;
   // Pochettes : d'abord la mémoire, sinon le réseau (puis on garde une copie).
   if (url.pathname.includes("/storage/v1/object/public/covers/")) {
     e.respondWith(caches.open(COVERS).then(async c => {
       const hit = await c.match(e.request);
-      if (hit) return hit;
+      // Une copie « opaque » n'est pas lisible par l'application : on la remplace par une copie lisible.
+      if (hit && !(e.request.mode === "cors" && hit.type === "opaque")) return hit;
       const res = await fetch(e.request);
       if (res.ok || res.type === "opaque") c.put(e.request, res.clone());
       return res;
