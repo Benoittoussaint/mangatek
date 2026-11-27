@@ -165,6 +165,7 @@
       </select>
       <button id="addBtn" class="primary">Ajouter un manga</button>
       <button id="checkBtn">Vérifier un prix</button>
+      <button id="pdfBtn">PDF</button>
     </div>
   </header>
   <main><div id="grid" class="grid"></div><div id="panel" class="panel" hidden></div></main>
@@ -861,6 +862,134 @@ $("#dlgClose").onclick = () => $("#dlg").close();
 // Toucher la zone sombre autour de la fiche la ferme.
 $("#dlg").addEventListener("click", e => { if (e.target === $("#dlg")) $("#dlg").close(); });
 
+// ---------- Export PDF d'une collection de mangas ----------
+// Le PDF est fabriqué sur le téléphone (jsPDF), puis partagé : « Enregistrer dans Fichiers », Livres, AirDrop...
+const JSPDF_URL = "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js";
+function loadJsPdf() {
+  return new Promise((ok, ko) => {
+    if (window.jspdf) return ok();
+    const s = document.createElement("script");
+    s.src = JSPDF_URL; s.onload = ok;
+    s.onerror = () => ko(new Error("Impossible de charger l’outil PDF (réseau ?)."));
+    document.head.appendChild(s);
+  });
+}
+// Police standard du PDF : lettres latines seulement (« Gotōge » devient « Gotoge »).
+const pdfText = s => String(s ?? "").normalize("NFC")
+  .replace(/[^\x20-\xff’«»…€]/g, c => c.normalize("NFD").replace(/[^\x20-\xff]/g, ""));
+const pdfKey = s => (s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase()
+  .replace(/^(the|les|le|la|l')\s+/, "").replace(/[^a-z0-9]/g, "");
+function pdfRanges(nums) {
+  const out = [];
+  for (let i = 0; i < nums.length; i++) {
+    let j = i;
+    while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) j++;
+    out.push(i === j ? nums[i] : j === i + 1 ? nums[i] + ", " + nums[j] : nums[i] + " à " + nums[j]);
+    i = j;
+  }
+  return out.join(", ");
+}
+function pdfSeries(list) {
+  const groups = new Map();
+  for (const m of list) {
+    const k = pdfKey(m.series);
+    if (!groups.has(k)) groups.set(k, { name: m.series, items: [] });
+    groups.get(k).items.push(m);
+  }
+  return [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([, g]) => {
+    const nums = [...new Set(g.items.map(m => m.tome).filter(n => n != null))].sort((a, b) => a - b);
+    const missing = [];
+    for (let n = 1; n <= (nums[nums.length - 1] || 0); n++) if (!nums.includes(n)) missing.push(n);
+    const pick = f => [...new Set(g.items.map(m => (m[f] || "").trim()).filter(Boolean))];
+    return { name: g.name, count: g.items.length, nums, missing,
+      extras: g.items.filter(m => m.tome == null).map(m => m.title || "sans titre"),
+      authors: pick("authors").slice(0, 1), publishers: pick("publisher").slice(0, 2),
+      priceNew: g.items.reduce((s, m) => s + (m.priceNew || 0), 0) };
+  });
+}
+
+async function exportMangasPdf(owner) {
+  const name = nameOf(owner);
+  const all = state.mangas.filter(m => m.owner === owner);
+  if (!all.length) return toast("Aucun manga à exporter.");
+  toast("Préparation du PDF...");
+  try { await loadJsPdf(); } catch (e) { return toast(e.message); }
+  const doc = new window.jspdf.jsPDF({ unit: "mm", format: "a4" });
+  const W = 210, H = 297, M = 16, ACCENT = [217, 102, 26], TEXT = [29, 27, 24], MUTED = [111, 106, 98];
+  let y = M;
+  const write = (txt, size, style, color, after) => {
+    doc.setFont("helvetica", style); doc.setFontSize(size); doc.setTextColor(...color);
+    const rows = doc.splitTextToSize(pdfText(txt), W - 2 * M);
+    const h = size * 0.42;
+    if (y + rows.length * h > H - M - 6) { doc.addPage(); y = M; }
+    doc.text(rows, M, y + h * 0.8);
+    y += rows.length * h + after;
+  };
+  const keepTogether = need => { if (y + need > H - M - 6) { doc.addPage(); y = M; } };
+  const rule = () => { doc.setDrawColor(228, 222, 212); doc.line(M, y, W - M, y); y += 4; };
+
+  const own = all.filter(m => !m.wish), wish = all.filter(m => m.wish);
+  const ownSeries = pdfSeries(own), wishSeries = pdfSeries(wish);
+  const value = own.reduce((s, m) => s + (m.priceNew || 0), 0);
+  write(`Mangatek de ${name}`, 22, "bold", ACCENT, 2);
+  write(`Extraction du ${new Date().toLocaleDateString("fr-FR")} · ${own.length} tome${own.length > 1 ? "s" : ""} · `
+    + `${ownSeries.length} série${ownSeries.length > 1 ? "s" : ""}${value ? " · valeur à neuf " + euros(value) : ""}`
+    + `${wish.length ? " · " + wish.length + " en wishlist" : ""}`, 10, "normal", MUTED, 6);
+
+  if (ownSeries.length) {
+    write("Collection", 15, "bold", TEXT, 2); rule();
+    for (const s of ownSeries) {
+      keepTogether(22);
+      write(`${s.name} (${s.count} tome${s.count > 1 ? "s" : ""})`, 12, "bold", TEXT, 1);
+      if (s.nums.length) write(`Tomes : ${pdfRanges(s.nums)}`, 10, "normal", TEXT, 1);
+      if (s.missing.length) write(`Manque : ${pdfRanges(s.missing)}`, 10, "bold", ACCENT, 1);
+      if (s.extras.length) write(`Hors série : ${s.extras.join(", ")}`, 10, "normal", TEXT, 1);
+      const info = [...s.authors, ...s.publishers].join(" · ");
+      if (info) write(info, 9, "normal", MUTED, 1);
+      y += 3;
+    }
+  }
+  if (wishSeries.length) {
+    y += 3; keepTogether(30);
+    write("Wishlist", 15, "bold", TEXT, 2); rule();
+    for (const s of wishSeries) {
+      keepTogether(14);
+      const tomes = s.nums.length ? "tome" + (s.nums.length > 1 ? "s " : " ") + pdfRanges(s.nums) : "";
+      write(`${s.name}${tomes ? " : " + tomes : ""}`, 11, "bold", TEXT, 1);
+      const info = [...s.publishers, s.priceNew ? "neuf " + euros(s.priceNew) : ""].filter(Boolean).join(" · ");
+      if (info) write(info, 9, "normal", MUTED, 3);
+    }
+  }
+  const pages = doc.getNumberOfPages();
+  for (let i = 1; i <= pages; i++) {
+    doc.setPage(i); doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.setTextColor(...MUTED);
+    doc.text(pdfText(`Mangatek de ${name} · page ${i} sur ${pages}`), W - M, H - 8, { align: "right" });
+  }
+
+  const fileName = `Mangatek ${pdfText(name)}.pdf`;
+  const blob = doc.output("blob");
+  const file = new File([blob], fileName, { type: "application/pdf" });
+  const url = URL.createObjectURL(blob);
+  // Le partage demande un nouveau geste : on affiche une fenêtre avec le bouton.
+  $("#dlgBody").innerHTML = `
+    <h2>PDF prêt</h2>
+    <div class="meta">${esc(fileName)} : ${pages} page${pages > 1 ? "s" : ""}, ${own.length} tome${own.length > 1 ? "s" : ""}${wish.length ? ", " + wish.length + " en wishlist" : ""}.</div>
+    <div class="meta">Sur iPhone, « Enregistrer ou partager », puis « Enregistrer dans Fichiers » ou Livres.</div>
+    <div class="row">
+      <button id="pdfShare" class="primary">Enregistrer ou partager</button>
+      <a id="pdfOpen" href="${url}" download="${esc(fileName)}" target="_blank" rel="noopener"
+         style="text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:9px 14px;color:var(--text)">Ouvrir</a>
+      <span class="spacer"></span><button id="closeBtn">Fermer</button>
+    </div>`;
+  $("#closeBtn").onclick = () => $("#dlg").close();
+  $("#pdfShare").onclick = async () => {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: fileName }); } catch (e) { /* partage annulé */ }
+    } else $("#pdfOpen").click();
+  };
+  openDialog();
+}
+
 // ---------- Démarrage ----------
 async function start() {
   const params = new URLSearchParams(location.search);
@@ -911,6 +1040,7 @@ $("#q").oninput = e => { state.q = e.target.value; render(); };
 $("#sort").onchange = e => { state.sort = e.target.value; savePrefs(); render(); };
 $("#addBtn").onclick = () => openAdd(state.tab === "Wishlist" ? "wish" : "collection");
 $("#checkBtn").onclick = () => openAdd("check");
+$("#pdfBtn").onclick = () => exportMangasPdf(state.viewing);
 window.addEventListener("online", render);
 window.addEventListener("offline", render);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
