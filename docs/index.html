@@ -955,11 +955,16 @@ function pdfSeries(list) {
     const missing = [];
     for (let n = 1; n <= (nums[nums.length - 1] || 0); n++) if (!nums.includes(n)) missing.push(n);
     const pick = f => [...new Set(g.items.map(m => (m[f] || "").trim()).filter(Boolean))];
-    // Cases de la grille : tomes possédés et manquants dans l'ordre, puis les hors-séries.
-    const byTome = new Map(g.items.filter(m => m.tome != null).map(m => [m.tome, m]));
+    // Cases de la grille : chaque livre possédé (même deux tomes portant le même numéro),
+    // dans l'ordre, avec un cadre pour un tome manquant entre le premier et le dernier possédé.
+    // Les tomes d'avant le premier possédé ne sont cités qu'en texte (« Manque : 1 à 17 »).
+    const numbered = g.items.filter(m => m.tome != null).sort((a, b) => a.tome - b.tome);
     const slots = [];
-    for (let n = 1; n <= (nums[nums.length - 1] || 0); n++) slots.push(byTome.has(n) ? { m: byTome.get(n), label: String(n) } : { label: String(n), missing: true });
-    nums.filter(n => n < 1).forEach(n => slots.unshift({ m: byTome.get(n), label: String(n) }));
+    numbered.forEach((m, i) => {
+      const prev = i ? numbered[i - 1].tome : m.tome;
+      for (let n = prev + 1; n < m.tome; n++) slots.push({ label: String(n), missing: true });
+      slots.push({ m, label: String(m.tome) });
+    });
     g.items.filter(m => m.tome == null).forEach(m => slots.push({ m, label: "HS" }));
     return { name: g.name, count: g.items.length, nums, missing, slots,
       extras: g.items.filter(m => m.tome == null).map(m => m.title || "sans titre"),
