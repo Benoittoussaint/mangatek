@@ -889,6 +889,37 @@ function pdfRanges(nums) {
   }
   return out.join(", ");
 }
+// Couverture réduite (160 pixels de large) pour un PDF léger ; null si l'image ne se charge pas.
+function pdfCover(url) {
+  return new Promise(ok => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const w = 160, h = Math.round(img.naturalHeight * w / img.naturalWidth) || 240;
+        const c = document.createElement("canvas"); c.width = w; c.height = h;
+        c.getContext("2d").drawImage(img, 0, 0, w, h);
+        ok({ data: c.toDataURL("image/jpeg", 0.75), ratio: h / w });
+      } catch (e) { ok(null); }
+    };
+    img.onerror = () => ok(null);
+    img.src = url;
+  });
+}
+async function pdfCovers(list) {
+  const urls = [...new Set(list.map(m => m.cover).filter(Boolean))], out = new Map();
+  let done = 0;
+  const next = async () => {
+    while (urls.length) {
+      const u = urls.shift();
+      out.set(u, await pdfCover(u));
+      if (++done % 10 === 0) toast(`Couvertures : ${done} sur ${done + urls.length}...`);
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, next));
+  return out;
+}
+
 function pdfSeries(list) {
   const groups = new Map();
   for (const m of list) {
@@ -901,7 +932,13 @@ function pdfSeries(list) {
     const missing = [];
     for (let n = 1; n <= (nums[nums.length - 1] || 0); n++) if (!nums.includes(n)) missing.push(n);
     const pick = f => [...new Set(g.items.map(m => (m[f] || "").trim()).filter(Boolean))];
-    return { name: g.name, count: g.items.length, nums, missing,
+    // Cases de la grille : tomes possédés et manquants dans l'ordre, puis les hors-séries.
+    const byTome = new Map(g.items.filter(m => m.tome != null).map(m => [m.tome, m]));
+    const slots = [];
+    for (let n = 1; n <= (nums[nums.length - 1] || 0); n++) slots.push(byTome.has(n) ? { m: byTome.get(n), label: String(n) } : { label: String(n), missing: true });
+    nums.filter(n => n < 1).forEach(n => slots.unshift({ m: byTome.get(n), label: String(n) }));
+    g.items.filter(m => m.tome == null).forEach(m => slots.push({ m, label: "HS" }));
+    return { name: g.name, count: g.items.length, nums, missing, slots,
       extras: g.items.filter(m => m.tome == null).map(m => m.title || "sans titre"),
       authors: pick("authors").slice(0, 1), publishers: pick("publisher").slice(0, 2),
       priceNew: g.items.reduce((s, m) => s + (m.priceNew || 0), 0) };
@@ -914,6 +951,7 @@ async function exportMangasPdf(owner) {
   if (!all.length) return toast("Aucun manga à exporter.");
   toast("Préparation du PDF...");
   try { await loadJsPdf(); } catch (e) { return toast(e.message); }
+  const covers = await pdfCovers(all);
   const doc = new window.jspdf.jsPDF({ unit: "mm", format: "a4" });
   const W = 210, H = 297, M = 16, ACCENT = [217, 102, 26], TEXT = [29, 27, 24], MUTED = [111, 106, 98];
   let y = M;
@@ -927,6 +965,31 @@ async function exportMangasPdf(owner) {
   };
   const keepTogether = need => { if (y + need > H - M - 6) { doc.addPage(); y = M; } };
   const rule = () => { doc.setDrawColor(228, 222, 212); doc.line(M, y, W - M, y); y += 4; };
+  // Grille de couvertures : 9 par ligne, numéro du tome dessous, cadre orange pour un tome manquant.
+  const CW = 17, CH = 25.5, GAP = (W - 2 * M - 9 * CW) / 8, ROW = CH + 6;
+  const grid = slots => {
+    for (let i = 0; i < slots.length; i += 9) {
+      keepTogether(ROW);
+      slots.slice(i, i + 9).forEach((sl, j) => {
+        const x = M + j * (CW + GAP);
+        const img = sl.m && sl.m.cover ? covers.get(sl.m.cover) : null;
+        if (img) {
+          const h = Math.min(CH, CW * img.ratio);
+          doc.addImage(img.data, "JPEG", x, y + (CH - h), CW, h);
+        } else if (sl.missing) {
+          doc.setDrawColor(...ACCENT); doc.setLineDashPattern([1, 1], 0); doc.rect(x, y, CW, CH); doc.setLineDashPattern([], 0);
+        } else {
+          doc.setFillColor(228, 222, 212); doc.rect(x, y, CW, CH, "F");
+          doc.setFont("helvetica", "normal"); doc.setFontSize(6); doc.setTextColor(...MUTED);
+          doc.text(doc.splitTextToSize(pdfText(sl.m.title || sl.m.series), CW - 2), x + CW / 2, y + CH / 2, { align: "center" });
+        }
+        doc.setFont("helvetica", sl.missing ? "bold" : "normal"); doc.setFontSize(7);
+        doc.setTextColor(...(sl.missing ? ACCENT : MUTED));
+        doc.text(sl.missing ? sl.label + " manque" : sl.label, x + CW / 2, y + CH + 3.5, { align: "center" });
+      });
+      y += ROW;
+    }
+  };
 
   const own = all.filter(m => !m.wish), wish = all.filter(m => m.wish);
   const ownSeries = pdfSeries(own), wishSeries = pdfSeries(wish);
@@ -939,13 +1002,14 @@ async function exportMangasPdf(owner) {
   if (ownSeries.length) {
     write("Collection", 15, "bold", TEXT, 2); rule();
     for (const s of ownSeries) {
-      keepTogether(22);
+      keepTogether(22 + ROW);
       write(`${s.name} (${s.count} tome${s.count > 1 ? "s" : ""})`, 12, "bold", TEXT, 1);
       if (s.nums.length) write(`Tomes : ${pdfRanges(s.nums)}`, 10, "normal", TEXT, 1);
       if (s.missing.length) write(`Manque : ${pdfRanges(s.missing)}`, 10, "bold", ACCENT, 1);
       if (s.extras.length) write(`Hors série : ${s.extras.join(", ")}`, 10, "normal", TEXT, 1);
       const info = [...s.authors, ...s.publishers].join(" · ");
-      if (info) write(info, 9, "normal", MUTED, 1);
+      if (info) write(info, 9, "normal", MUTED, 2);
+      grid(s.slots);
       y += 3;
     }
   }
@@ -953,11 +1017,13 @@ async function exportMangasPdf(owner) {
     y += 3; keepTogether(30);
     write("Wishlist", 15, "bold", TEXT, 2); rule();
     for (const s of wishSeries) {
-      keepTogether(14);
+      keepTogether(14 + ROW);
       const tomes = s.nums.length ? "tome" + (s.nums.length > 1 ? "s " : " ") + pdfRanges(s.nums) : "";
       write(`${s.name}${tomes ? " : " + tomes : ""}`, 11, "bold", TEXT, 1);
       const info = [...s.publishers, s.priceNew ? "neuf " + euros(s.priceNew) : ""].filter(Boolean).join(" · ");
-      if (info) write(info, 9, "normal", MUTED, 3);
+      if (info) write(info, 9, "normal", MUTED, 2);
+      grid(s.slots.filter(sl => !sl.missing));
+      y += 2;
     }
   }
   const pages = doc.getNumberOfPages();
