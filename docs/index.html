@@ -889,18 +889,45 @@ function pdfRanges(nums) {
   }
   return out.join(", ");
 }
-// Couverture réduite (160 pixels de large) pour un PDF léger ; null si l'image ne se charge pas.
-// Chargée en direct (« pdf=1 ») : la mémoire hors ligne garde des copies que le PDF ne peut pas lire.
+// Couverture réduite (160 pixels de large) pour un PDF léger.
+// Plusieurs méthodes à la suite, car la mémoire hors ligne et Safari peuvent bloquer l'une ou l'autre.
+// Renvoie { data, ratio } ou { error } avec la raison de l'échec.
+function pdfShrink(src) {
+  const w = 160, h = Math.round(src.height * w / src.width) || 240;
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  c.getContext("2d").drawImage(src, 0, 0, w, h);
+  return { data: c.toDataURL("image/jpeg", 0.75), ratio: h / w };
+}
+function pdfImage(src, cors) {
+  return new Promise((ok, ko) => {
+    const img = new Image();
+    if (cors) img.crossOrigin = "anonymous";
+    img.onload = () => ok(img);
+    img.onerror = () => ko(new Error("image illisible"));
+    img.src = src;
+  });
+}
+async function pdfDecode(blob) {
+  try { return pdfShrink(await createImageBitmap(blob)); }
+  catch (e) {
+    const u = URL.createObjectURL(blob);
+    try { return pdfShrink(await pdfImage(u, false)); } finally { URL.revokeObjectURL(u); }
+  }
+}
 async function pdfCover(url) {
-  try {
-    const res = await fetch(url + (url.includes("?") ? "&" : "?") + "pdf=1", { mode: "cors", cache: "no-store" });
-    if (!res.ok) return null;
-    const bmp = await createImageBitmap(await res.blob());
-    const w = 160, h = Math.round(bmp.height * w / bmp.width) || 240;
-    const c = document.createElement("canvas"); c.width = w; c.height = h;
-    c.getContext("2d").drawImage(bmp, 0, 0, w, h);
-    return { data: c.toDataURL("image/jpeg", 0.75), ratio: h / w };
-  } catch (e) { return null; }
+  const sep = url.includes("?") ? "&" : "?";
+  const reasons = [];
+  for (const [label, src, opts] of [["direct", url + sep + "pdf=1", { mode: "cors", cache: "no-store" }],
+                                    ["mémoire", url, { mode: "cors" }]]) {
+    try {
+      const res = await fetch(src, opts);
+      if (!res.ok) { reasons.push(`${label} : erreur ${res.status}`); continue; }
+      return await pdfDecode(await res.blob());
+    } catch (e) { reasons.push(`${label} : ${e.message || e}`); }
+  }
+  try { return pdfShrink(await pdfImage(url + sep + "pdf=2", true)); }
+  catch (e) { reasons.push(`image : ${e.message}`); }
+  return { error: reasons.join(" ; ") };
 }
 async function pdfCovers(list) {
   const urls = [...new Set(list.map(m => m.cover).filter(Boolean))], out = new Map();
@@ -912,7 +939,7 @@ async function pdfCovers(list) {
       if (++done % 10 === 0) toast(`Couvertures : ${done} sur ${done + urls.length}...`);
     }
   };
-  await Promise.all(Array.from({ length: 6 }, next));
+  await Promise.all(Array.from({ length: 4 }, next));
   return out;
 }
 
@@ -968,7 +995,8 @@ async function exportMangasPdf(owner) {
       keepTogether(ROW);
       slots.slice(i, i + 9).forEach((sl, j) => {
         const x = M + j * (CW + GAP);
-        const img = sl.m && sl.m.cover ? covers.get(sl.m.cover) : null;
+        const got = sl.m && sl.m.cover ? covers.get(sl.m.cover) : null;
+        const img = got && got.data ? got : null;
         if (img) {
           const h = Math.min(CH, CW * img.ratio);
           doc.addImage(img.data, "JPEG", x, y + (CH - h), CW, h);
@@ -1028,6 +1056,16 @@ async function exportMangasPdf(owner) {
     doc.text(pdfText(`Mangatek de ${name} · page ${i} sur ${pages}`), W - M, H - 8, { align: "right" });
   }
 
+  // Bilan des couvertures, pour savoir lesquelles manquent et pourquoi.
+  const label = m => `${m.series}${m.tome != null ? " " + m.tome : " (hors série)"}${m.wish ? " (wishlist)" : ""}`;
+  const noCover = all.filter(m => !m.cover);
+  const failed = all.filter(m => m.cover && !(covers.get(m.cover) || {}).data);
+  const okCount = all.length - noCover.length - failed.length;
+  const report = `<div class="meta">Couvertures : ${okCount} sur ${all.length}.</div>`
+    + (failed.length ? `<details class="meta"><summary>${failed.length} couverture${failed.length > 1 ? "s" : ""} non chargée${failed.length > 1 ? "s" : ""} (détail)</summary>`
+      + failed.map(m => `<div>${esc(label(m))} : ${esc((covers.get(m.cover) || {}).error || "?")}<br><span style="word-break:break-all">${esc(m.cover)}</span></div>`).join("") + "</details>" : "")
+    + (noCover.length ? `<details class="meta"><summary>${noCover.length} tome${noCover.length > 1 ? "s" : ""} sans couverture enregistrée</summary>`
+      + noCover.map(m => `<div>${esc(label(m))}</div>`).join("") + "</details>" : "");
   const fileName = `Mangatek ${pdfText(name)}.pdf`;
   const blob = doc.output("blob");
   const file = new File([blob], fileName, { type: "application/pdf" });
@@ -1036,6 +1074,7 @@ async function exportMangasPdf(owner) {
   $("#dlgBody").innerHTML = `
     <h2>PDF prêt</h2>
     <div class="meta">${esc(fileName)} : ${pages} page${pages > 1 ? "s" : ""}, ${own.length} tome${own.length > 1 ? "s" : ""}${wish.length ? ", " + wish.length + " en wishlist" : ""}.</div>
+    ${report}
     <div class="meta">Sur iPhone, « Enregistrer ou partager », puis « Enregistrer dans Fichiers » ou Livres.</div>
     <div class="row">
       <button id="pdfShare" class="primary">Enregistrer ou partager</button>
