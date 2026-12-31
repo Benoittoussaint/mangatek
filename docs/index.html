@@ -233,6 +233,20 @@ async function fn(action, payload = {}) {
 
 function rowToManga(r) { return Object.assign({}, r.data, { id: r.id, owner: r.owner }); }
 function mangaData(m) { const d = Object.assign({}, m); delete d.id; delete d.owner; return d; }
+// Fiches de secours (Open Library) : « ONE PIECE 13 » sans numéro de tome rejoint la série « One Piece », tome 13.
+// Seulement si la même personne a déjà cette série : « Mob Psycho 100 » n'est pas touché.
+function fixSeries(m, all) {
+  if (m.tome != null) return m;
+  const x = (m.series || "").match(/^(.*?)[\s,.:-]+(?:t(?:ome)?\.?|vol(?:ume)?\.?|n°)?\s*(\d{1,3})\s*$/i);
+  if (!x || !key(x[1])) return m;
+  const same = all.filter(o => o !== m && o.owner === m.owner && o.tome != null && key(o.series) === key(x[1]));
+  if (!same.length) return m;
+  m.series = same[0].series; m.tome = Number(x[2]);
+  // Auteur écrit en japonais : on reprend celui de la série.
+  const known = same.find(o => /[a-z]/i.test(o.authors || ""));
+  if (known && !/[a-z]/i.test(m.authors || "")) m.authors = known.authors;
+  return m;
+}
 const saveCache = () => store.set("cache", { me: state.me, mangas: state.mangas, profiles: state.profiles });
 
 async function loadAll() {
@@ -242,6 +256,7 @@ async function loadAll() {
   ]);
   if (mangas.error) throw mangas.error;
   state.mangas = mangas.data.map(rowToManga);
+  state.mangas.forEach(m => fixSeries(m, state.mangas));
   state.profiles = profiles.data || [];
   saveCache();
   precacheCovers();
@@ -703,6 +718,7 @@ function openAdd(mode) {
       return showManualForm(M.wish, Object.assign(nextFrom(lastAdded), { isbn, cover: r.cover }),
         m => { remember(m); if (scanned) nextButton(`« ${esc(fullName(m))} » ajouté${M.wish ? " à ta wishlist" : ""}.`); });
     }
+    fixSeries(Object.assign(r, { owner }), state.mangas);
     if (mode === "check") return showCheck(r, owner);
     if (scanned) {
       // Saisie en série : ajout direct, puis on propose tout de suite le tome suivant.
@@ -803,6 +819,7 @@ function showManualForm(wish, pre, onDone) {
 
 async function addManga(item, btn) {
   if (!item.series) { toast("Il faut au moins le nom de la série."); return false; }
+  fixSeries(Object.assign(item, { owner: state.me }), state.mangas);
   const label = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "Ajout..."; }
   try {
